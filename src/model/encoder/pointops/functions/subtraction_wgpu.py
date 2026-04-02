@@ -5,15 +5,21 @@ This is a direct port of subtraction_forward_cuda_kernel from
 subtraction_cuda_kernel.cu, using wgpu-py to dispatch a WGSL compute shader
 instead of CUDA.
 
-Usage:
+Usage (numpy):
     from pointops.subtraction_wgpu import subtraction_forward_wgpu
     output = subtraction_forward_wgpu(input1, input2, idx)
+
+Usage (PyTorch autograd, drop-in replacement for the CUDA version):
+    from pointops.subtraction_wgpu import subtraction_wgpu
+    output = subtraction_wgpu(input1, input2, idx)
 """
 
 import os
 import struct
 
 import numpy as np
+import torch
+from torch.autograd import Function
 import wgpu
 import wgpu.utils
 
@@ -25,8 +31,11 @@ _SHADER_PATH = os.path.join(
 with open(_SHADER_PATH) as f:
     _SHADER_SOURCE = f.read()
 
-# Module-level device (created lazily)
+# Module-level device and pipeline (created lazily, reused across calls)
 _device = None
+_pipeline = None
+
+_WORKGROUP_SIZE = 256  # must match @workgroup_size in the shader
 
 
 def _get_device():
@@ -35,6 +44,17 @@ def _get_device():
         adapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
         _device = adapter.request_device_sync()
     return _device
+
+
+def _get_pipeline(device):
+    global _pipeline
+    if _pipeline is None:
+        shader_module = device.create_shader_module(code=_SHADER_SOURCE)
+        _pipeline = device.create_compute_pipeline(
+            layout="auto",
+            compute={"module": shader_module, "entry_point": "subtraction_forward"},
+        )
+    return _pipeline
 
 
 def subtraction_forward_wgpu(input1, input2, idx):
@@ -58,17 +78,12 @@ def subtraction_forward_wgpu(input1, input2, idx):
     total_elements = n * nsample * c
 
     device = _get_device()
-
-    # Create the compute pipeline
-    shader_module = device.create_shader_module(code=_SHADER_SOURCE)
-    compute_pipeline = device.create_compute_pipeline(
-        layout="auto",
-        compute={"module": shader_module, "entry_point": "subtraction_forward"},
-    )
+    compute_pipeline = _get_pipeline(device)
 
     # Uniform buffer for params (n, nsample, c as u32)
     params_data = struct.pack("III", n, nsample, c)
-    # Pad to 16 bytes (WebGPU requires uniform buffers to be 16-byte aligned)
+    # Pad to 16 bytes (WebGPU requires uniform buffer binding sizes to be
+    # multiples of 16)
     params_data += b"\x00" * (16 - len(params_data))
     buf_params = device.create_buffer_with_data(
         data=params_data,
@@ -110,8 +125,7 @@ def subtraction_forward_wgpu(input1, input2, idx):
     )
 
     # Dispatch compute shader
-    workgroup_size = 256  # must match @workgroup_size in shader
-    num_workgroups = (total_elements + workgroup_size - 1) // workgroup_size
+    num_workgroups = (total_elements + _WORKGROUP_SIZE - 1) // _WORKGROUP_SIZE
 
     command_encoder = device.create_command_encoder()
     compute_pass = command_encoder.begin_compute_pass()
@@ -125,3 +139,54 @@ def subtraction_forward_wgpu(input1, input2, idx):
     output_data = device.queue.read_buffer(buf_output)
     output = np.frombuffer(output_data, dtype=np.float32).reshape(n, nsample, c)
     return output.copy()
+
+
+class SubtractionWgpu(Function):
+    """PyTorch autograd wrapper around the WGPU subtraction forward kernel.
+
+    The backward pass falls back to a pure-PyTorch implementation since WGSL
+    lacks native f32 atomicAdd (required by the CUDA backward kernel).
+    """
+
+    @staticmethod
+    def forward(ctx, input1, input2, idx):
+        """
+        input: input1: (n, c), input2: (n, c), idx: (n, nsample)
+        output: (n, nsample, c)
+        """
+        assert input1.is_contiguous() and input2.is_contiguous()
+        ctx.save_for_backward(idx, input1, input2)
+
+        # Move tensors to CPU numpy for the WGPU kernel
+        np_input1 = input1.detach().cpu().numpy()
+        np_input2 = input2.detach().cpu().numpy()
+        np_idx = idx.detach().cpu().to(torch.int32).numpy()
+
+        np_output = subtraction_forward_wgpu(np_input1, np_input2, np_idx)
+        return torch.from_numpy(np_output).to(device=input1.device)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        """
+        input: grad_out: (n, nsample, c)
+        output: grad_input1: (n, c), grad_input2: (n, c)
+
+        Pure-PyTorch fallback: WGSL has no native f32 atomicAdd, so we use
+        scatter_add_ which achieves the same result as the CUDA atomicAdd
+        backward kernel.
+        """
+        idx, input1, input2 = ctx.saved_tensors
+        n, nsample, c = grad_output.shape
+
+        # grad_input1[n_idx, c_idx] += sum over nsample of grad_output[n_idx, s, c_idx]
+        grad_input1 = grad_output.sum(dim=1)
+
+        # grad_input2[idx[n_idx, s], c_idx] -= grad_output[n_idx, s, c_idx]
+        grad_input2 = torch.zeros_like(input2)
+        idx_expanded = idx.unsqueeze(-1).expand(-1, -1, c)  # (n, nsample, c)
+        grad_input2.scatter_add_(0, idx_expanded, -grad_output)
+
+        return grad_input1, grad_input2, None
+
+
+subtraction_wgpu = SubtractionWgpu.apply
